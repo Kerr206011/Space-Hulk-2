@@ -76,18 +76,27 @@ class Server:
         
         self.server_socket.bind((self.host, self.port))
         self.server_socket.listen()
+        self.server_socket.settimeout(1)
         threading.Thread(target=self.accept_clients, args=()).start()
         threading.Thread(target=self.broadcast_listener, daemon=True).start()
         logger.info(f"started on Port {self.port} with Host {self.host}")
         return True
 
     def accept_clients(self):
-        """
-        Constantly listens for new clients trying to connect and creates handelers for new clients.
-        """
         while self.running:
-            conn, addr = self.server_socket.accept()
-            threading.Thread(target=self.handle_client, args=(conn, addr)).start()
+            try:
+                conn, addr = self.server_socket.accept()
+                threading.Thread(
+                    target=self.handle_client,
+                    args=(conn, addr),
+                    daemon=True
+                ).start()
+
+            except socket.timeout:
+                continue
+
+            except OSError:
+                break
 
     def handle_client(self, conn, addr):
         name = None
@@ -118,7 +127,8 @@ class Server:
                         if self.server_host == None:
                             self.server_host = {"conn":conn, "addr":addr, "name":name, "role":GameRole.SPECTATOR}
                             # print(self.server_host[2])
-                        self.clients.append({"conn":conn, "addr":addr, "name":name, "role":GameRole.SPECTATOR})
+                        with lock:
+                            self.clients.append({"conn":conn, "addr":addr, "name":name, "role":GameRole.SPECTATOR})
                         self.spectators.append({"conn":conn, "addr":addr, "name":name, "role":GameRole.SPECTATOR})
                         self.send_lobby_update()
 
@@ -228,7 +238,7 @@ class Server:
                                         case "deploy_bl":
                                             for tile in self.map:
                                                 if tile.x == message["tile"][0] and tile.y == message["tile"][1]:
-                                                    logger.info(f"TILE FOUND AT {(tile.x, tile.y)}")
+                                                    logger.info(f"TILE FOUND AT: X {tile.x}, Y {tile.y}")
                                                     if tile.blips.__len__() > 2:
                                                         logger.log(f"NO FREE SLOTS!")
                                                     else:
@@ -255,6 +265,7 @@ class Server:
                                         elif message["dir"] == "left":
                                             model.face = model.face.turn_left()
                                         self.send_game_update()
+                                        logger.info(f"SENDING UPDATE!")
                                         break
 
                     elif message["purpose"] == "finished_deploy":
@@ -299,11 +310,27 @@ class Server:
                         self.shutdown()
 
     def send(self, conn, message):
-        conn.sendall((json.dumps(message) + "\n").encode())
+        try:
+            conn.sendall(
+                (json.dumps(message) + "\n").encode()
+            )
+        except (BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                OSError):
+            logger.warning(f"Could not send message {message} to {conn}.")
+        # conn.sendall((json.dumps(message) + "\n").encode())
 
     def send_lobby_update(self):
-        players = [(c["name"], c["role"].name) for c in self.clients]
-        for c in self.clients:
+        with self.lock:
+            clients = self.clients.copy()
+
+        players = [
+            (c["name"], c["role"].name)
+            for c in clients
+        ]
+
+        for c in clients:
             self.send(c["conn"], {
                 "purpose": "lobby_update",
                 "players": players,
@@ -464,8 +491,8 @@ class Server:
 
         try:
             self.server_socket.close()
-        except:
-            pass
+        except Exception:
+            logger.exception("Client disconnected unexpectedly")
 
         # Alle offenen Client-Sockets schließen
         for c in self.clients:
